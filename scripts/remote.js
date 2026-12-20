@@ -12,7 +12,13 @@
  *
  * 凭据只从平台本地 data/state.json 读取，不出现在命令行、日志或打包文件中。
  * 部署时会自动选择运行时：宿主机 Node >= 20 → systemd/nohup；否则 → Docker 容器
- * （优先复用目标机已有的 node 镜像，避免依赖 Docker Hub 可达性）。
+ * （优先复用目标机已有的 node 镜像，避免依赖 Docker Hub 可达性）；两者都没有时
+ * 走方案 B 跨平台运行时引导（scripts/node-runtime.js）：按 OS/arch 自动装 Node。
+ *
+ * 方案 B 相关环境变量：
+ *   DP_NODE_VERSION   Node 版本（默认 v22.22.3）
+ *   DP_NODE_MIRROR    下载源前缀（默认 https://nodejs.org/dist）
+ *   DP_BOOTSTRAP_NODE 设为 0 关闭自动引导（回到「需手工装 Node/Docker」的报错）
  */
 
 const fs = require('fs');
@@ -165,11 +171,13 @@ function buildArchive(outFile) {
 
 /* --------------------------- 宿主机 Node 运行方式 -------------------------- */
 
-function unitFile(nodeBin, target) {
+function unitFile(nodeBin, target, binDir = '') {
   return [
     '[Unit]', 'Description=DevPlatform Unified Console',
     'After=network-online.target', 'Wants=network-online.target', '',
     '[Service]', 'Type=simple', `WorkingDirectory=${target}/platform`,
+    // 方案 B：自动引导的 Node 不在系统 PATH，注入其 bin 目录，保证 npm / node 子进程可用。
+    ...(binDir ? [`Environment="PATH=${binDir}:/usr/local/bin:/usr/bin:/bin"`] : []),
     'Environment=PORT=9000', `Environment=DATA_DIR=${target}/data`,
     `Environment=WORKSPACE_DIR=${target}/workspace`,
     'Environment=GITEA_URL=http://localhost:3002',
@@ -183,18 +191,20 @@ function unitFile(nodeBin, target) {
   ].join('\n');
 }
 
-async function startOnHost(server, target, nodeBin) {
-  const install = await run(server, `cd ${target}/platform && npm install --omit=dev --no-audit --no-fund 2>&1 | tail -20`, 300000, '安装平台依赖');
+async function startOnHost(server, target, nodeBin, binDir = '') {
+  // 方案 B：bootstrap 出来的 Node 不在系统 PATH，给 npm / nohup 显式加 PATH 前缀。
+  const pathPrefix = binDir ? `PATH=${binDir}:$PATH ` : '';
+  const install = await run(server, `cd ${target}/platform && ${pathPrefix}npm install --omit=dev --no-audit --no-fund 2>&1 | tail -20`, 300000, '安装平台依赖');
   if (install.code !== 0) console.log('⚠ 依赖安装未完全成功，平台仍可零依赖运行（SSH/代理能力关闭）。');
 
   const init = (await run(server, 'cat /proc/1/comm', 15000)).stdout.trim();
   if (init === 'systemd') {
     const unitLocal = path.join(os.tmpdir(), 'devplatform.service');
-    fs.writeFileSync(unitLocal, unitFile(nodeBin, target), 'utf8');
+    fs.writeFileSync(unitLocal, unitFile(nodeBin, target, binDir), 'utf8');
     await sftpPut(server, unitLocal, `/etc/systemd/system/${SERVICE_NAME}.service`);
     await run(server, `systemctl daemon-reload && systemctl enable ${SERVICE_NAME} >/dev/null 2>&1; systemctl restart ${SERVICE_NAME} && sleep 2 && systemctl is-active ${SERVICE_NAME}`, 90000, '注册并启动 systemd 服务');
   } else {
-    await run(server, `pkill -f "${target}/platform/src/server.js" 2>/dev/null || true; cd ${target}/platform && PORT=9000 DATA_DIR=${target}/data WORKSPACE_DIR=${target}/workspace nohup ${nodeBin} src/server.js >> ${target}/data/server.log 2>&1 & sleep 2; echo "PID=$(pgrep -f '${target}/platform/src/server.js' | head -1)"`, 60000, '以 nohup 后台启动');
+    await run(server, `pkill -f "${target}/platform/src/server.js" 2>/dev/null || true; cd ${target}/platform && ${pathPrefix}PORT=9000 DATA_DIR=${target}/data WORKSPACE_DIR=${target}/workspace nohup ${nodeBin} src/server.js >> ${target}/data/server.log 2>&1 & sleep 2; echo "PID=$(pgrep -f '${target}/platform/src/server.js' | head -1)"`, 60000, '以 nohup 后台启动');
   }
 }
 
@@ -375,14 +385,14 @@ async function readAdminToken(server, target) {
 /** 远端 curl 用的鉴权头：从远端 .env 现场取值，命令字符串里不出现令牌。 */
 const remoteAuthFlag = (target) => `-H "Authorization: Bearer $(grep -E '^ADMIN_TOKEN=' ${target}/.env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\\r\\n')"`;
 
-async function bootstrapRemote(host, server, token = '') {
+async function bootstrapRemote(host, server, token = '', deployDir = '/data/platform') {
   const base = `http://${host}:9000`;
   const auth = token ? { authorization: `Bearer ${token}` } : {};
   const payload = {
     name: server.name, host: server.host, port: server.port || 22,
     username: server.username, password: server.password || '',
     privateKey: server.privateKey || '', privateKeyPath: server.privateKeyPath || '',
-    passphrase: server.passphrase || '', deployDir: '/data/platform',
+    passphrase: server.passphrase || '', deployDir,
   };
   try {
     // 幂等：重复部署时更新同一条记录，避免产生多条相同服务器。
@@ -454,8 +464,76 @@ async function ensureDshRuntime(server) {
   }
 }
 
+/* --------------------- 跨平台 Node 运行时引导（方案 B） -------------------- */
+
+const nodeRuntime = require(path.join(__dirname, 'node-runtime.js'));
+
+/**
+ * 探测目标机平台特征，喂给 node-runtime.js 的纯函数做判定。
+ * 全部用 POSIX shell 内建 / 常见命令，失败项留空，由判定层降级处理。
+ */
+async function detectRemotePlatform(server) {
+  const probeCmd = [
+    'echo "S=$(uname -s 2>/dev/null || echo unknown)"',
+    'echo "M=$(uname -m 2>/dev/null || echo unknown)"',
+    'echo "HOME_DIR=$HOME"',
+    'echo "PREFIX=${PREFIX:-}"',
+    'echo "TERMUX=$([ -n "${PREFIX:-}" ] && echo "$PREFIX" | grep -q com.termux && echo 1 || echo 0)"',
+    'echo "ANDROID=$([ "$(uname -o 2>/dev/null)" = "Android" ] && echo 1 || echo 0)"',
+    'echo "MUSL=$((ldd --version 2>&1 | grep -qi musl || [ -f /etc/alpine-release ]) && echo 1 || echo 0)"',
+    'echo "SYSTEMD=$([ "$(cat /proc/1/comm 2>/dev/null)" = "systemd" ] && echo 1 || echo 0)"',
+  ].join('; ');
+  const r = await run(server, probeCmd, 30000, '探测目标机平台');
+  const kv = {};
+  for (const line of String(r.stdout || '').split(/\r?\n/)) {
+    const m = /^([A-Z_]+)=(.*)$/.exec(line.trim());
+    if (m) kv[m[1]] = m[2];
+  }
+  return {
+    unameS: kv.S, unameM: kv.M, home: kv.HOME_DIR, prefix: kv.PREFIX,
+    isTermux: kv.TERMUX === '1', isAndroid: kv.ANDROID === '1',
+    isMusl: kv.MUSL === '1', hasSystemd: kv.SYSTEMD === '1',
+  };
+}
+
+/**
+ * 无 Node、无 Docker 时按平台引导 Node 运行时，返回 { target, nodeBin, binDir }；
+ * 不支持 / 已关闭引导时抛出带人工指引的错误（沿用原有报错语义）。
+ */
+async function bootstrapNodeRuntime(server, target) {
+  const plan = nodeRuntime.resolveRuntime(await detectRemotePlatform(server), {
+    target,
+    version: process.env.DP_NODE_VERSION,
+    mirror: process.env.DP_NODE_MIRROR,
+    enabled: process.env.DP_BOOTSTRAP_NODE !== '0',
+  });
+  console.log(`▶ 平台：${plan.label} · 策略：${plan.strategyLabel}`);
+  if (plan.hint) console.log(`  ${plan.hint.replace(/\n/g, '\n  ')}`);
+  if (!plan.enabled) {
+    throw new Error('已通过 DP_BOOTSTRAP_NODE=0 关闭运行时自动引导；请手工安装 Node >= 20 或 Docker 后重新 deploy');
+  }
+  if (plan.kind !== 'auto' && plan.kind !== 'pkg') {
+    throw new Error(`无法在此平台自动引导 Node 运行时：${plan.hint || plan.label}`);
+  }
+
+  const localScript = path.join(os.tmpdir(), 'dp_node_bootstrap.sh');
+  const remoteScript = '/tmp/dp_node_bootstrap.sh';
+  fs.writeFileSync(localScript, plan.script.replace(/\r\n/g, '\n'), { encoding: 'utf8', mode: 0o700 });
+  await sftpPut(server, localScript, remoteScript);
+  const r = await run(server, `chmod +x ${remoteScript} && sh ${remoteScript}`, 600000, `引导 Node 运行时 (${plan.strategyLabel})`);
+  if (!/NODE_READY/.test(String(r.stdout || ''))) {
+    throw new Error(`Node 运行时引导失败：${String(r.stdout || r.stderr || '').trim().split('\n').slice(-3).join(' ')}`);
+  }
+
+  // pkg 类（Termux）node 落在 $PREFIX/bin，需现场取绝对路径；auto 类用解压目录。
+  const nodeBin = plan.nodeBin || String((await run(server, 'command -v node', 15000)).stdout || '').trim();
+  if (!nodeBin) throw new Error('Node 运行时引导后仍找不到 node，请检查目标机 PATH');
+  const binDir = plan.binDir || nodeBin.replace(/\/node$/, '');
+  return { target: plan.target, nodeBin, binDir };
+}
+
 async function cmdDeploy(host, rawTarget = '/data/platform') {
-  const target = normalizeTarget(rawTarget);
+  let target = normalizeTarget(rawTarget);
   const server = loadServer(host);
   console.log(`目标：${server.username}@${server.host} → ${target}`);
 
@@ -464,7 +542,33 @@ async function cmdDeploy(host, rawTarget = '/data/platform') {
   const count = buildArchive(archive);
   console.log(`▶ 已打包 ${count} 个文件，${(fs.statSync(archive).size / 1024).toFixed(1)} KB（不含凭据/依赖/运行时数据）`);
 
-  // 2) 上传并解压
+  // 2) 探测运行时与平台（方案 B 可能在这里调整最终 target，故须早于解压）
+  const runtime = await run(server,
+    'echo "===NODE==="; (command -v node && node -v) || echo none; echo "===DOCKER==="; (command -v docker && docker --version) || echo none',
+    30000, '探测运行时');
+  const nodeMajor = Number((runtime.stdout.match(/v(\d+)\.\d+\.\d+/) || [])[1] || 0);
+  const hasDocker = /Docker version/.test(runtime.stdout);
+
+  let nodeBin = '';
+  let binDir = '';
+  let useContainer = false;
+  if (nodeMajor >= 20) {
+    nodeBin = (await run(server, 'command -v node', 15000)).stdout.trim();
+    console.log(`✔ 宿主机 Node ${nodeMajor}，使用 systemd/nohup 方式`);
+  } else if (hasDocker) {
+    console.log('ℹ 宿主机无 Node >= 20（或 glibc 过旧），使用 Docker 容器方式');
+    useContainer = true;
+  } else {
+    // 方案 B：无 Node、无 Docker → 按 OS/arch 自动引导 Node 运行时，再走源码直跑。
+    console.log('ℹ 无 Node >= 20 且无 Docker，启用跨平台运行时引导（方案 B）');
+    const boot = await bootstrapNodeRuntime(server, target);
+    target = boot.target;
+    nodeBin = boot.nodeBin;
+    binDir = boot.binDir;
+    console.log(`✔ Node 运行时就绪：${nodeBin}，使用 systemd/nohup 方式`);
+  }
+
+  // 3) 上传并解压（target 已最终确定）
   const remoteArchive = '/tmp/devplatform-deploy.tar.gz';
   await sftpPut(server, archive, remoteArchive);
   console.log('▶ 压缩包已上传');
@@ -478,25 +582,11 @@ async function cmdDeploy(host, rawTarget = '/data/platform') {
     ? '✔ 已读取远端 ADMIN_TOKEN（机器通道），部署收尾 API 调用将带令牌，不打印令牌值'
     : '⚠ 远端 .env 未配置 ADMIN_TOKEN：强制登录模式下部署收尾的体检 / 服务器登记会被 401 拦截');
 
-  // 3) 选择运行时
-  const runtime = await run(server,
-    'echo "===NODE==="; (command -v node && node -v) || echo none; echo "===DOCKER==="; (command -v docker && docker --version) || echo none',
-    30000, '探测运行时');
-  const nodeMajor = Number((runtime.stdout.match(/v(\d+)\.\d+\.\d+/) || [])[1] || 0);
-  const hasDocker = /Docker version/.test(runtime.stdout);
+  // 4) 启动
+  if (useContainer) await startInContainer(server, target, host);
+  else await startOnHost(server, target, nodeBin, binDir);
 
-  if (nodeMajor >= 20) {
-    const nodeBin = (await run(server, 'command -v node', 15000)).stdout.trim();
-    console.log(`✔ 宿主机 Node ${nodeMajor}，使用 systemd/nohup 方式`);
-    await startOnHost(server, target, nodeBin);
-  } else if (hasDocker) {
-    console.log('ℹ 宿主机无 Node >= 20（或 glibc 过旧），使用 Docker 容器方式');
-    await startInContainer(server, target, host);
-  } else {
-    throw new Error('目标机既没有 Node >= 20，也没有 Docker，无法运行平台');
-  }
-
-  // 4) 验证 + 收紧状态文件权限
+  // 5) 验证 + 收紧状态文件权限
   await run(server, `chmod 600 ${target}/data/state.json 2>/dev/null || true; chmod 600 ${target}/.env 2>/dev/null || true`, 15000);
   const health = await run(server, 'curl -s --max-time 8 http://127.0.0.1:9000/api/health', 30000, '远端健康检查');
   if (!health.stdout.includes('"ok":true')) {
@@ -507,7 +597,7 @@ async function cmdDeploy(host, rawTarget = '/data/platform') {
   // v0.4.8：AI 终端依赖的 dsh 运行时（Docker 环境才需要；无 Docker 时跳过）。
   if (hasDocker) await ensureDshRuntime(server);
 
-  await bootstrapRemote(host, server, adminToken);
+  await bootstrapRemote(host, server, adminToken, target);
 
   // v0.3.4：部署收尾立刻跑一次深度体检 + 自动处置，把新环境的能力与所选通道
   // 直接打印在部署日志里；这样「换机器部署」不需要登录控制台再排查一遍。

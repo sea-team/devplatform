@@ -3,7 +3,8 @@ name: 构建 Windows 发行包并发布 Release
 # 发布资产：devplatform-windows.zip（全量绿色包，随包自带 Gitea / OpenList / VS Code CLI）、
 # devplatform-windows-lite.zip（轻量包）、devplatform-services.zip（服务程序补充包）、
 # devplatform.exe（自包含单文件）、devplatform-dist.zip（clone 后安装器自动下载的组件包）、
-# SHA256SUMS.txt。二进制在 CI 里由 windows/fetch-services.ps1 从官方源抓取并校验。
+# install-linux.sh（Linux 一键安装入口，复用方案 B 矩阵）、SHA256SUMS.txt。
+# 二进制在 CI 里由 windows/fetch-services.ps1 从官方源抓取并校验。
 # 触发：推送 v* tag（推荐），或在 Actions 页面手动运行（可指定 tag）。
 on:
   push:
@@ -54,6 +55,14 @@ jobs:
         run: |
           ./windows/fetch-services.ps1 -Root (Get-Location).Path -RequireCore
 
+      # Linux 一键安装入口由方案 B 的 AUTO_ARTIFACTS 矩阵生成，发布前校验不漂移。
+      - name: 校验 Linux 一键安装入口与方案 B 矩阵一致
+        shell: bash
+        run: |
+          node scripts/gen-install-linux.js --check
+          node scripts/smoke-install-linux.js
+          cp scripts/install-linux.sh install-linux.sh
+
       - name: 打包可分发 zip（排除 .env / data / workspace）
         shell: pwsh
         run: |
@@ -82,9 +91,13 @@ jobs:
         run: |
           $tag = '${{ steps.meta.outputs.tag }}'
           $header = @(
-            "DevPlatform $tag · Windows 免安装发行包（集成服务程序已随包自带）",
+            "DevPlatform $tag · Windows 免安装发行包（集成服务程序已随包自带）+ Linux 一键安装入口",
             '',
             '由 GitHub Actions 在 windows-latest 上构建，并把官方原版二进制内嵌进全量包。',
+            '',
+            'Linux 一键安装（复用方案 B 的跨平台运行时引导）：',
+            '  curl -fsSL https://github.com/sea-team/devplatform/releases/latest/download/install-linux.sh | sh',
+            '详见 docs/LOW-END-INSTALL-LINUX.md；不装 Docker 与集成服务，按需在控制台接入。',
             '',
             "Commit: $env:GITHUB_SHA",
             ''
@@ -96,7 +109,7 @@ jobs:
           $notes | Out-File -FilePath final-notes.md -Encoding utf8
           $assets = @('devplatform-dist.zip', 'devplatform-windows.zip',
                       'devplatform-windows-lite.zip', 'devplatform-services.zip',
-                      'devplatform.exe', 'SHA256SUMS.txt')
+                      'devplatform.exe', 'install-linux.sh', 'SHA256SUMS.txt')
           # 幂等发布：先尝试创建；若 tag 上已存在 Release（或上次删 tag 残留）则删除后重建，
           # 避免 workflow 因 $exists 误判导致 Release 缺失。
           $extra = @()
@@ -118,5 +131,6 @@ jobs:
             devplatform-windows-lite.zip
             devplatform-services.zip
             devplatform.exe
+            install-linux.sh
             SHA256SUMS.txt
 

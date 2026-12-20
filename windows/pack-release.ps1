@@ -13,6 +13,7 @@
     devplatform-services.zip      仅三个官方二进制 + 清单，放进 windows\bootstrap\
                                   即可让轻量包 / git clone 安装也变成离线
     devplatform.exe               独立自包含单文件，放到任意空目录双击即可运行
+    install-linux.sh              Linux 一键安装入口（若输出目录已放入，纳入哈希清单）
     SHA256SUMS.txt                以上文件的哈希
 
   -IncludeServices 时要求 windows\bin 下已有三项二进制（先跑 windows\fetch-services.ps1）。
@@ -176,6 +177,9 @@ try {
 # 4) 汇总校验文件（覆盖 pack-dist.ps1 写的单文件版本）
 $assets = @($distZip, $fullZip, $exeOut)
 if ($IncludeServices) { $assets += @($liteZip, $svcZip) }
+# Linux 一键安装入口：若输出目录已放入（CI 由 release.yml 复制），纳入哈希清单便于离线校验。
+$installSh = Join-Path $OutputDir 'install-linux.sh'
+if (Test-Path -LiteralPath $installSh) { $assets += $installSh }
 $lines = @()
 foreach ($f in $assets) {
   $hash = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLower()
