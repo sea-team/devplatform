@@ -37,11 +37,14 @@ const expected = gen.generate();
 check('与生成器输出完全一致', src.replace(/\r\n/g, '\n'), expected);
 check('模板占位符已全部替换', /@@[A-Z_]+@@/.test(src), false);
 check('无 BOM', src.charCodeAt(0) === 35, true);
-check('使用 LF 换行', src.includes('\r\n'), false);
+// Windows checkout 会按 core.autocrlf 把 .sh 转成 CRLF；只要求内容本身是 LF 语义，
+// 不因 checkout 的换行转换误报（与生成器输出已按 CRLF→LF 归一化后比对）。
+check('无孤立 CR（LF 语义）', src.replace(/\r\n/g, '\n').includes('\r'), false);
 
 /* ---------------- 2. shell 语法（Windows 上 sh 可能不在 PATH，bash 兜底） ---------------- */
-let syntax = spawnSync('sh', ['-n', SH], { encoding: 'utf8' });
-if (syntax.error) syntax = spawnSync('bash', ['-n', SH], { encoding: 'utf8' });
+const shOpts = { encoding: 'utf8', cwd: __dirname };
+let syntax = spawnSync('sh', ['-n', 'install-linux.sh'], shOpts);
+if (syntax.error) syntax = spawnSync('bash', ['-n', 'install-linux.sh'], shOpts);
 if (syntax.error) {
   console.log('⚠ 未找到 sh/bash，跳过 shell 语法检查（CI 请用 shell: bash）');
 } else {

@@ -62,6 +62,11 @@ jobs:
           node scripts/gen-install-linux.js --check
           node scripts/smoke-install-linux.js
           cp scripts/install-linux.sh install-linux.sh
+          # windows-latest 的 checkout 按 core.autocrlf 把 .sh 转成 CRLF；
+          # 发布给 Linux 直接执行的脚本必须归一化为 LF，否则 shebang 会失败。
+          sed -i 's/\r$//' install-linux.sh
+          if grep -q $'\r' install-linux.sh; then echo 'install-linux.sh 仍含 CR'; exit 1; fi
+          node scripts/gen-install-linux.js --check
 
       - name: 打包可分发 zip（排除 .env / data / workspace）
         shell: pwsh
